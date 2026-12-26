@@ -16,7 +16,9 @@ For tray menu items you can use right away, see [BetterTrayMenu](https://github.
 | `getTrayEntries()` | The current tray menu before any layout, as `[{ key, label, type, checked }]`. Keys: plugin items `<owner>/<id>`, Equibop's items `equibop/<label>`, separators `separator/<index>`. |
 | `setTrayLayout(layout)` | Rearranges the whole tray menu, including Equibop's own items. `layout` is `{ tree, hidden, disabled? }`: `tree` lists nodes in order, each `{ key, label? }` (an entry, optionally renamed), `{ separator: true }` or `{ submenu: { label, children } }`; `hidden` lists keys to leave out; `disabled` lists keys to grey out (items that are already disabled stay disabled). Entries in neither (e.g. new ones) are added at the end. `null` restores the normal menu. Moved and renamed Equibop items keep working. The MenuCustomisation plugin uses this for its tray editor. |
 
-Tray items only appear while NativeUtils is enabled.
+Tray items only appear while NativeUtils is enabled, and the clipboard helpers do nothing while it is disabled (`copyText` returns `false`, `readText` an empty string).
+
+An owner name is up to 64 characters, has no `/` and isn't `equibop` or `separator`, so its keys can't be mistaken for Equibop's own. Up to 50 owners can have items at once.
 
 How the tray works: Equicord loads plugin native code before Equibop builds its tray, so NativeUtils wraps Electron's `Tray.setContextMenu` and adds the registered items whenever Equibop sets the menu. Nothing on disk is changed. If an Equibop update builds its tray differently, the extra items simply stop appearing and Equibop's own menu keeps working.
 

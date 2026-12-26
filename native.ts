@@ -17,6 +17,9 @@ const PATTERNS = {
     maxIdLength: 64,
     maxLabelLength: 100,
     maxItemsPerOwner: 20,
+    maxOwners: 50,
+    /** Owner names that would make a plugin item's key look like one of Equibop's own items or a separator. */
+    reservedOwners: ["equibop", "separator"],
     /** How long `waitTrayClick` waits before answering null, so the renderer can poll again. */
     clickWaitMs: 25_000,
     itemTypes: ["normal", "checkbox", "separator"],
@@ -83,6 +86,7 @@ const waiters = new Map<string, (id: string | null) => void>();
 const pendingClicks = new Map<string, string[]>();
 let tray: Tray | null = null;
 let baseMenu: Menu | null = null;
+let hasContextMenu = false;
 let layout: TrayLayout | null = null;
 let lastEntries: Array<Entry<unknown>> = [];
 
@@ -166,6 +170,7 @@ function toTemplate(placed: Placed<MenuItem | MenuItemConstructorOptions>[]): Ar
         if (p.label === p.entry.label && !p.disabled) return source;
         if (!(source instanceof MenuItem)) return { ...source, label: p.label, enabled: source.enabled !== false && !p.disabled };
         return {
+            id: source.id,
             label: p.label,
             type: source.type,
             checked: source.checked,
@@ -205,6 +210,7 @@ const originalPopUp = Tray.prototype.popUpContextMenu;
 Tray.prototype.setContextMenu = function (this: Tray, menu: Menu | null) {
     tray = this;
     baseMenu = menu;
+    hasContextMenu = menu !== null;
     return originalSetContextMenu.call(this, menu && buildMenu(menu));
 };
 
@@ -217,7 +223,10 @@ Tray.prototype.popUpContextMenu = function (this: Tray, menu?: Menu, position?: 
 function refresh() {
     refreshSni();
     if (!tray || tray.isDestroyed() || !baseMenu) return;
-    originalSetContextMenu.call(tray, buildMenu(baseMenu));
+    const menu = buildMenu(baseMenu);
+    // A tray that only pops its menu up (Equibop's Electron tray on Linux) must not get a context menu set,
+    // which would stop its click events. Its menu is built again on every popup anyway.
+    if (hasContextMenu) originalSetContextMenu.call(tray, menu);
 }
 
 interface SniItem {
@@ -229,13 +238,15 @@ interface SniItem {
 }
 
 interface SniModule {
-    setStatusNotifierMenu(items: SniItem[]): void;
-    setStatusNotifierMenuClickCallback(callback: (id: number) => void): void;
+    setStatusNotifierMenu(items: SniItem[]): boolean;
+    updateStatusNotifierMenuItem(id: number, label: string): boolean;
+    setStatusNotifierMenuClickCallback(callback: (id: number) => void): boolean;
 }
 
 const isSniModule = (value: unknown): value is SniModule =>
     typeof value === "object" && value !== null
     && typeof (value as Partial<SniModule>).setStatusNotifierMenu === "function"
+    && typeof (value as Partial<SniModule>).updateStatusNotifierMenuItem === "function"
     && typeof (value as Partial<SniModule>).setStatusNotifierMenuClickCallback === "function";
 
 let sni: SniModule | null = null;
@@ -289,19 +300,27 @@ function hookSni() {
     if (!isSniModule(exports)) return;
     sni = exports;
     const setMenu = exports.setStatusNotifierMenu.bind(exports);
+    const updateItem = exports.updateStatusNotifierMenuItem.bind(exports);
     const setClick = exports.setStatusNotifierMenuClickCallback.bind(exports);
     sniOriginalSetMenu = setMenu;
     exports.setStatusNotifierMenu = (items: SniItem[]) => {
         sniBaseItems = items;
-        setMenu(buildSniItems(items));
+        return setMenu(buildSniItems(items));
     };
-    exports.setStatusNotifierMenuClickCallback = (callback: (id: number) => void) => {
+    // Equibop renames its Open/Hide item this way. The new label has to reach our copy of its menu too,
+    // or the next refresh would bring the old one back.
+    exports.updateStatusNotifierMenuItem = (id: number, label: string) => {
+        const item = sniBaseItems?.find(i => i.id === id);
+        if (!sniBaseItems || !item) return updateItem(id, label);
+        item.label = label;
+        return isEnabled() ? setMenu(buildSniItems(sniBaseItems)) : updateItem(id, label);
+    };
+    exports.setStatusNotifierMenuClickCallback = (callback: (id: number) => void) =>
         setClick((id: number) => {
             const route = sniRoutes.get(id);
             if (route) emitClick(route.owner, route.id);
             else callback(id);
         });
-    };
 }
 
 function refreshSni() {
@@ -313,6 +332,9 @@ hookSni();
 RendererSettings.addChangeListener(`plugins.${PATTERNS.pluginName}.enabled`, refresh);
 
 const isText = (value: unknown, max: number): value is string => typeof value === "string" && value.length > 0 && value.length <= max;
+
+const isOwner = (value: unknown): value is string =>
+    isText(value, PATTERNS.maxOwnerLength) && !value.includes("/") && !PATTERNS.reservedOwners.some(name => name === value);
 
 function parseItem(value: unknown): TrayItem | null {
     if (typeof value !== "object" || value === null) return null;
@@ -355,22 +377,24 @@ function parseLayout(value: unknown): TrayLayout | null {
 }
 
 export function copyText(_: IpcMainInvokeEvent, text: unknown) {
-    if (typeof text !== "string" || !text || text.length > PATTERNS.maxTextLength) return false;
+    if (!isEnabled() || typeof text !== "string" || !text || text.length > PATTERNS.maxTextLength) return false;
     clipboard.writeText(text);
     return true;
 }
 
 export function readText() {
-    return clipboard.readText();
+    return isEnabled() ? clipboard.readText() : "";
 }
 
 export function setTrayItems(_: IpcMainInvokeEvent, owner: unknown, items: unknown) {
-    if (!isText(owner, PATTERNS.maxOwnerLength) || !Array.isArray(items) || items.length > PATTERNS.maxItemsPerOwner) return false;
+    if (!isOwner(owner) || !Array.isArray(items) || items.length > PATTERNS.maxItemsPerOwner) return false;
     const parsed = items.map(parseItem);
     if (parsed.some(item => item === null)) return false;
     const valid = parsed.filter((item): item is TrayItem => item !== null);
-    if (valid.length) ownerItems.set(owner, valid);
-    else {
+    if (valid.length) {
+        if (!ownerItems.has(owner) && ownerItems.size >= PATTERNS.maxOwners) return false;
+        ownerItems.set(owner, valid);
+    } else {
         ownerItems.delete(owner);
         pendingClicks.delete(owner);
         waiters.get(owner)?.(null);
@@ -400,7 +424,7 @@ export function hasTray() {
 }
 
 export function waitTrayClick(_: IpcMainInvokeEvent, owner: unknown) {
-    if (!isText(owner, PATTERNS.maxOwnerLength)) return Promise.resolve(null);
+    if (!isOwner(owner)) return Promise.resolve(null);
     const queued = pendingClicks.get(owner)?.shift();
     if (queued) return Promise.resolve(queued);
     waiters.get(owner)?.(null);
